@@ -147,6 +147,14 @@ function normalizeUsage(
 }
 
 /**
+ * Author role of a streamed message, mirroring the wire field on
+ * `message-start`. Widened beyond the protocol's `MessageRole` to include
+ * `"tool"`, which the runtime emits for tool-result messages on the
+ * `messages` channel.
+ */
+export type AssembledMessageRole = "ai" | "human" | "system" | "tool";
+
+/**
  * Mutable view of a streamed message as message and content-block events are
  * assembled into a single structure.
  */
@@ -154,6 +162,16 @@ export interface AssembledMessage {
   id: string;
   namespace: string[];
   blocks: ContentBlock[];
+  /**
+   * Author role of the message. Defaults to `"ai"` when omitted on the wire.
+   * Use this to filter tool / human / system messages out of an
+   * assistant-only chat surface — they are carried on the same `messages`
+   * channel and their content blocks would otherwise be indistinguishable
+   * from AI tokens in {@link StreamingMessage.text}.
+   */
+  role: AssembledMessageRole;
+  /** Tool-call id this message responds to. Set only when `role === "tool"`. */
+  tool_call_id?: string;
   node?: string;
   usage?: UsageInfo;
   metadata?: MessageMetadata;
@@ -193,6 +211,14 @@ export class StreamingMessage
 {
   readonly id: string;
   readonly namespace: string[];
+  /**
+   * Author role of the message. Defaults to `"ai"` when omitted on the wire.
+   * Filter on this to keep tool / human / system messages out of an
+   * assistant-only chat surface.
+   */
+  readonly role: AssembledMessageRole;
+  /** Tool-call id this message responds to. Set only when `role === "tool"`. */
+  readonly tool_call_id: string | undefined;
   node: string | undefined;
   readonly metadata: MessageMetadata | undefined;
   readonly assembled: AssembledMessage;
@@ -216,6 +242,8 @@ export class StreamingMessage
     this.namespace = assembled.namespace;
     this.node = assembled.node;
     this.metadata = assembled.metadata;
+    this.role = assembled.role;
+    this.tool_call_id = assembled.tool_call_id;
     this.#textPromise = new Promise<string>((r) => {
       this.#resolveText = r;
     });
@@ -681,12 +709,20 @@ export class MessageAssembler {
     if (data.event === "message-start") {
       const key = messageKeyFor(event);
       this.activeByNamespaceNode.set(namespaceNodeKey, key);
+      const startData = data as typeof data & {
+        role?: AssembledMessageRole;
+        tool_call_id?: string;
+      };
       const message: AssembledMessage = {
         id: data.id,
         namespace: [...event.params.namespace],
         node: event.params.node,
         metadata: data.metadata,
         blocks: [],
+        role: startData.role ?? "ai",
+        ...(typeof startData.tool_call_id === "string"
+          ? { tool_call_id: startData.tool_call_id }
+          : {}),
       };
       this.activeMessages.set(key, message);
       return { kind: "message-start", key, message, event };
@@ -707,6 +743,7 @@ export class MessageAssembler {
         namespace: [...event.params.namespace],
         node: event.params.node,
         blocks: [],
+        role: "ai",
       };
       this.activeMessages.set(syntheticKey, synthetic);
       return this.consume(event);
